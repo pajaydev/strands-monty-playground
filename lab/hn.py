@@ -25,14 +25,16 @@ API_DOCS = """\
 You can call these Hacker News functions from your Python code. They return plain dicts and lists.
 - top_stories(limit=30) -> list of stories on the front page, in rank order
 - new_stories(limit=30), best_stories(limit=30) -> same shape
-- get_items(ids) -> list of stories or comments for up to 100 ids (fetched in parallel)
-- get_comments(story_id, limit=50) -> flat list of comments (depth 0 = top-level), oldest threads first
+- get_items(ids) -> list of stories or comments for up to 100 ids (fetched in parallel); deleted items are skipped
+- get_comments(story_id, limit=50) -> flat list of comments, each with a "depth" (0 = top-level), oldest threads first
 - get_user(username) -> {"id", "karma", "created", "about"}
 - search(query, days=7, limit=20) -> stories matching the text from the last N days, best match first
-- post_digest(title, body) -> posts a markdown digest to the team channel. The user must approve it first;
-  if they deny it, the call raises PermissionError.
+- post_digest(title, body) -> posts a markdown digest to the team channel. When asked to post, call it
+  directly from your code: the app pauses the code and asks the user to approve, so don't ask for confirmation
+  in chat first. If they deny it, the call raises PermissionError.
 A story looks like {"id", "title", "url", "domain", "score", "by", "time", "comments", "text"}.
-A comment looks like {"id", "by", "time", "text", "depth", "parent"}.
+A comment looks like {"id", "by", "time", "text", "parent"}, plus "depth" when it comes from get_comments().
+"url", "domain", "by" and "time" can be None.
 Prefer one script that fetches and combines everything, over many small runs."""
 
 _cache: dict[str, tuple[float, object]] = {}  # url -> (expires_at, data)
@@ -222,3 +224,45 @@ def make_functions(channel: list[dict]) -> dict:
 
 # Calls that pause the sandbox until the user approves or denies them in the UI.
 NEEDS_APPROVAL = {"post_digest"}
+
+
+# Type stubs for Monty's type checker, so code that calls these functions wrongly is rejected before it runs.
+TYPE_STUBS = '''
+from typing import TypedDict
+
+class Story(TypedDict):
+    id: int
+    title: str
+    url: str | None
+    domain: str | None
+    score: int
+    by: str | None
+    time: str | None
+    comments: int
+    text: str
+
+class Comment(TypedDict):
+    id: int
+    by: str | None
+    time: str | None
+    text: str
+    parent: int
+
+class ThreadComment(Comment):
+    depth: int
+
+class User(TypedDict):
+    id: str
+    karma: int
+    created: str | None
+    about: str
+
+def top_stories(limit: int = 30) -> list[Story]: ...
+def new_stories(limit: int = 30) -> list[Story]: ...
+def best_stories(limit: int = 30) -> list[Story]: ...
+def get_items(ids: list[int]) -> list[Story | Comment]: ...
+def get_comments(story_id: int, limit: int = 50) -> list[ThreadComment]: ...
+def get_user(username: str) -> User: ...
+def search(query: str, days: int = 7, limit: int = 20) -> list[Story]: ...
+def post_digest(title: str, body: str) -> str: ...
+'''

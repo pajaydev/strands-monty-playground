@@ -12,23 +12,75 @@ from pydantic_monty import (
     MontyError,
     MontyRuntimeError,
     MontySyntaxError,
+    MontyTypingError,
     NameLookupSnapshot,
 )
 
-from sandbox import LIMITS
+from lab.sandbox.basic import LIMITS
 
-# Monty's max_duration_secs counts total time over a session's whole life (dumps carry it too),
-# so a long-lived session uses the pool's per-call request_timeout instead.
-RUN_TIMEOUT_SECS = LIMITS["max_duration_secs"]
-SESSION_LIMITS = {k: v for k, v in LIMITS.items() if k != "max_duration_secs"}
+# max_feed_duration_secs restarts at every run, so one long-lived session can use it directly.
+RUN_TIMEOUT_SECS = LIMITS["max_feed_duration_secs"]
+# max_suspensions counts every host call over the session's whole life (default 1000), and this
+# session lives for a whole conversation. MAX_HOST_CALLS below is the real per-run budget.
+SESSION_LIMITS = {**LIMITS, "max_suspensions": 1_000_000}
 MAX_REPR = 200
 # Host-call time doesn't count toward RUN_TIMEOUT_SECS, so cap host calls separately.
 MAX_HOST_CALLS = 200
 MAX_HOST_SECS = 60
+# Each open conversation keeps one worker checked out, and the pool has at most one worker per CPU.
+# Without a timeout, the conversation after that would wait forever for a free worker.
+CHECKOUT_TIMEOUT_SECS = 10
+SLOW_REPR = "(not shown: repr() hit a sandbox limit)"
 
 
 def new_pool() -> Monty:
-    return Monty(request_timeout=RUN_TIMEOUT_SECS)
+    # request_timeout is a backstop: the sandbox raises TimeoutError itself before this kills the worker.
+    return Monty(request_timeout=RUN_TIMEOUT_SECS + 5, checkout_timeout=CHECKOUT_TIMEOUT_SECS)
+
+
+def hit_limit(e: MontyError) -> bool:
+    """True when the run was stopped by a time or memory limit (or the worker died).
+
+    After that, Monty makes no promises about the session's heap: a MemoryError leaves the big list
+    in place, so every later run fails too. Go back to the last good dump instead of reusing it.
+    """
+    if isinstance(e, MontyCrashedError):
+        return True
+    return isinstance(e, MontyRuntimeError) and isinstance(e.exception(), (TimeoutError, MemoryError))
+
+
+def read_variables(owner) -> list[dict]:
+    """Name, type and repr of each of `owner.names`, read from `owner._session`.
+
+    Reading a variable runs its `__repr__` inside the sandbox, which can itself hit a limit. Such a
+    name goes into `owner.slow_names`, so it isn't retried (and paid for) on every later run until
+    the code assigns it again, and the session is reopened from the last good dump.
+    """
+    found = []
+    for name in sorted(owner.names):
+        if name in owner.slow_names:
+            found.append({"name": name, "type": "?", "value": SLOW_REPR})
+            continue
+        try:
+            type_name, value = owner._session.feed_run(
+                f"(type({name}).__name__, repr({name}))", skip_type_check=True)
+        except MontyError as e:
+            if hit_limit(e):
+                owner.slow_names.add(name)
+                owner._reopen()
+                found.append({"name": name, "type": "?", "value": SLOW_REPR})
+            continue  # otherwise: deleted, or never bound because the run failed early
+        if len(value) > MAX_REPR:
+            value = value[:MAX_REPR] + "…"
+        found.append({"name": name, "type": type_name, "value": value})
+    return found
+
+
+def source_line(code: str, position) -> int | None:
+    """1-based line of a snapshot's position in `code` (positions are UTF-8 byte offsets)."""
+    if position is None or not position.filename.startswith("<python-input"):
+        return None
+    return code.encode()[: position.start].count(b"\n") + 1
 
 
 class _AssignedNames(ast.NodeVisitor):
@@ -79,6 +131,7 @@ class HostCall:
     error: str | None = None
     approved: bool | None = None  # None: didn't need approval
     returned: str | None = None  # short description of what Monty was resumed with
+    line: int | None = None  # line of the agent's code that made the call
 
 
 def describe(value) -> str:
@@ -101,6 +154,7 @@ class PendingApproval:
     snapshot: FunctionSnapshot
     out: CollectStreams
     calls: list[HostCall]
+    line: int | None = None
     started: float = field(default_factory=time.perf_counter)
 
 
@@ -112,8 +166,12 @@ class StatefulSandbox:
     """
 
     def __init__(self, pool: Monty, functions: dict | None = None, needs_approval: set[str] | None = None,
-                 count_requests=None):
+                 count_requests=None, type_stubs: str | None = None):
         self.pool = pool
+        # With stubs, Monty type-checks each run before executing it, so a wrong call to a host
+        # function comes back as an error the agent can fix, instead of failing halfway through.
+        self.type_stubs = type_stubs
+        self.slow_names: set[str] = set()
         self.functions = functions or {}
         self.needs_approval = needs_approval or set()
         self.count_requests = count_requests or (lambda: 0)
@@ -127,7 +185,8 @@ class StatefulSandbox:
         self._session = self._open()
 
     def _open(self):
-        session = self.pool.checkout(limits=SESSION_LIMITS)
+        session = self.pool.checkout(limits=SESSION_LIMITS, type_check=self.type_stubs is not None,
+                                     type_check_stubs=self.type_stubs)
         session.__enter__()
         if self.last_dump:
             session.load_session(self.last_dump)
@@ -158,13 +217,13 @@ class StatefulSandbox:
             self.last_calls = p.calls
             started = time.perf_counter()
             if approved:
-                result = self._call_host(p.name, p.args, p.kwargs, p.calls, approved=True)
+                result = self._call_host(p.name, p.args, p.kwargs, p.calls, approved=True, line=p.line)
             else:
-                p.calls.append(HostCall(p.name, p.args, p.kwargs, 0.0, approved=False))
+                p.calls.append(HostCall(p.name, p.args, p.kwargs, 0.0, approved=False, line=p.line))
                 result = {"exception": PermissionError(f"The user denied {p.name}().")}
             return self._execute(lambda: p.snapshot.resume(result), p.code, p.out, p.calls, started)
 
-    def _call_host(self, name, args, kwargs, calls, approved=None) -> dict:
+    def _call_host(self, name, args, kwargs, calls, approved=None, line=None) -> dict:
         started = time.perf_counter()
         self.count_requests()  # reset this thread's HTTP counter
         try:
@@ -174,7 +233,7 @@ class StatefulSandbox:
             # Host errors surface inside the sandbox as ordinary Python exceptions.
             result, error, returned = {"exception": e}, f"{type(e).__name__}: {e}", None
         calls.append(HostCall(name, args, kwargs, (time.perf_counter() - started) * 1000,
-                              self.count_requests(), error, approved, returned))
+                              self.count_requests(), error, approved, returned, line))
         return result
 
     def _drive(self, snap, code, out, calls, started):
@@ -186,6 +245,7 @@ class StatefulSandbox:
             if not isinstance(snap, FunctionSnapshot):
                 raise MontyError("async code isn't supported here")
             name = snap.function_name
+            line = source_line(code, snap.position)
             if snap.is_os_function:
                 snap = snap.resume_not_handled()  # filesystem, env, etc.: Monty's default denial
             elif name not in self.functions:
@@ -194,10 +254,10 @@ class StatefulSandbox:
                 snap = snap.resume({"exception": RuntimeError(
                     f"host call budget exceeded ({MAX_HOST_CALLS} calls or {MAX_HOST_SECS}s per run)")})
             elif name in self.needs_approval:
-                self.pending = PendingApproval(name, snap.args, snap.kwargs, code, snap, out, calls)
+                self.pending = PendingApproval(name, snap.args, snap.kwargs, code, snap, out, calls, line)
                 return None
             else:
-                snap = snap.resume(self._call_host(name, snap.args, snap.kwargs, calls))
+                snap = snap.resume(self._call_host(name, snap.args, snap.kwargs, calls, line=line))
         return snap.output
 
     def _execute(self, start, code, out, calls, started) -> str:
@@ -214,7 +274,14 @@ class StatefulSandbox:
                 )
             else:
                 status = f"result: {result!r}"
-        except (MontySyntaxError, MontyRuntimeError) as e:
+        except MontyTypingError as e:
+            status = f"error: the type check failed, so none of this code ran:\n{e.display()}"
+        except MontyRuntimeError as e:
+            status = f"error:\n{e.display()}"
+            if hit_limit(e):
+                crashed = True
+                status += "\nThe sandbox hit a resource limit, so variables were restored to before this run."
+        except MontySyntaxError as e:
             status = f"error:\n{e.display()}"
         except MontyCrashedError as e:
             crashed = True
@@ -224,38 +291,30 @@ class StatefulSandbox:
             status = f"error: {e}"
         if crashed:
             self.pending = None
+            self.close()
             self._restore()
         elif not self.pending:
             # A failed run can still bind names before it raises, so track them either way.
-            self.names |= assigned_names(code)
+            assigned = assigned_names(code)
+            self.names |= assigned
+            self.slow_names -= assigned
             self.last_dump = self._session.dump()
-            self._vars = self._read_variables()
+            self._vars = read_variables(self)
         stdout = "".join(text for _, text in out.output)
         return f"stdout:\n{stdout}\n{status}"
 
     def _restore(self) -> None:
         self._session = self._open()
         self.restores += 1
-        self._vars = self._read_variables()
+        self._vars = read_variables(self)
+
+    def _reopen(self) -> None:
+        self.close()
+        self._session = self._open()
 
     def variables(self) -> list[dict]:
         """Name, type and repr of every tracked variable, as of the last finished run."""
         return self._vars
-
-    def _read_variables(self) -> list[dict]:
-        found = []
-        for name in sorted(self.names):
-            try:
-                type_name, value = self._session.feed_run(f"(type({name}).__name__, repr({name}))")
-            except MontyCrashedError:
-                self._session = self._open()  # e.g. repr of a huge object timed out
-                break
-            except MontyError:
-                continue  # deleted, or never bound because the run failed early
-            if len(value) > MAX_REPR:
-                value = value[:MAX_REPR] + "…"
-            found.append({"name": name, "type": type_name, "value": value})
-        return found
 
     def state_size(self) -> int:
         return len(self.last_dump or b"")

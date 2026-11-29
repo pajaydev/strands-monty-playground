@@ -1,0 +1,28 @@
+[server]
+# Only this machine can reach the app. It runs agents on the server's API keys and AWS credentials.
+address = "localhost"
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
+primaryColor = "#6D28D9"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F5F3FF"
+textColor = "#1E1B2E"
+borderColor = "#E6E1F5"
+showWidgetBorder = true
+baseRadius = "0.7rem"
+buttonRadius = "0.6rem"
+codeFont = "'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace"
+codeBackgroundColor = "#FAF9FF"
+headingFontWeights = [750, 700, 650, 600, 600, 600]
+showSidebarBorder = true
+
+[theme.sidebar]
+backgroundColor = "#FBFAFF"
+secondaryBackgroundColor = "#F1EDFD"
+
+[client]
+toolbarMode = "minimal"
